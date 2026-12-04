@@ -9,15 +9,19 @@
 #      It stages the version in package.json at the head of main: npm holds the
 #      exact tarball the verify job tested, and nobody can install it yet.
 #   3. An npm maintainer of @belongnet/metakeep-wagmi-connector approves the staged version. On
-#      npmjs.com: profile menu -> Staged Packages -> Approve, with 2FA. From a
-#      terminal: npm stage list @belongnet/metakeep-wagmi-connector, then npm stage approve <stage-id>.
+#      npmjs.com: profile menu -> Staged Packages -> Approve, with 2FA. Approve
+#      only the version whose SHASUM is the one in the run summary. From a
+#      terminal: npm stage approve <stage-id>, with the id from the summary.
 #   4. The run waits up to 20 minutes for that approval. Once npm serves the
 #      tarball, it creates the v<version> tag and the GitHub release and ends
 #      green. If the approval comes later, the run ends red: approve, then use
-#      "Re-run failed jobs" on that run, which finishes the tag and the release.
+#      "Re-run failed jobs" on that same run, which finishes the tag and the
+#      release. "Re-run all jobs" or a new run cannot do that: only the run
+#      that staged a version knows which commit to tag.
 #
-# A green run means that npm serves the tested tarball and that the tag and the
-# GitHub release exist. Every other outcome is red.
+# A release run is green only when npm serves the tested tarball and the tag
+# and the GitHub release exist. Runs for pull requests and pushes only build
+# and test.
 #
 # Other cases:
 #   - A release that is tagged but never reached npm: still start the run from
@@ -26,8 +30,10 @@
 #     and is in the history of main.
 #   - A prerelease, or a version lower than the newest published one: npm
 #     refuses it without a dist-tag. Pass one with -f dist_tag=<name>.
-#   - Always leave "Use workflow from" on main and never pass --ref: a run
-#     started from another branch or tag only builds and tests.
+#   - A staged version that should not go out: reject it on npmjs.com and
+#     cancel the run. To stage again, start a new run.
+#   - Always leave "Use workflow from" on main and never pass --ref: a manual
+#     run from another branch or tag fails at once.
 #
 # There is no npm token. npm authenticates this workflow through trusted
 # publishing (OIDC). Before the first release, an npm maintainer adds a trusted
@@ -42,8 +48,9 @@
 # npm removed legacy tokens in November 2025 and ends token publishing in
 # January 2027, so do not add an NPM_TOKEN back.
 #
-# The source, pack and publish steps are the ones belongnet/sdk uses and tests
-# (test/npm-publish-workflow.test.ts there). Change them there first.
+# The source, pack, staging and finalization steps follow belongnet/sdk's
+# release workflow, which has tests for them (test/npm-publish-workflow.test.ts
+# there). Change them there first.
 name: Package
 
 on:
@@ -89,6 +96,10 @@ jobs:
       - name: Resolve the ref to a commit
         id: resolve
         run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::A manual run of this workflow is a release, and releases start from main. Start it again with \"Use workflow from\" set to main. To release an existing tag, pass it as the ref input."
+            exit 1
+          fi
           if [ -z "$REF" ]; then
             commit="$GITHUB_SHA"
           else
@@ -311,27 +322,37 @@ jobs:
           if [ "$COMMIT" != "$GITHUB_SHA" ]; then
             export NPM_CONFIG_PROVENANCE=false
           fi
+          # npm's review page shows this sha1 as the SHASUM of a staged version.
+          shasum="$(openssl dgst -sha1 -r "$TARBALL" | cut -d ' ' -f 1)"
           args=("$TARBALL" --access public --ignore-scripts)
           if [ -n "$DIST_TAG" ]; then
             args+=(--tag "$DIST_TAG")
           fi
-          if ! npm stage publish "${args[@]}"; then
+          answer="$(mktemp)"
+          if ! npm stage publish "${args[@]}" | tee "$answer"; then
             grep -h ' oidc ' "$HOME"/.npm/_logs/*-debug-*.log || true
             echo "::error::Staging $PACKAGE@$VERSION failed; the npm error is above."
             echo "For authentication or 404 errors, check the trusted publisher on npmjs.com for $PACKAGE ($GH_REPO, npm-publish.yml). A new entry expires unless its first release succeeds within 2 days."
-            echo "If the version is already staged, finish the run that staged it. If that run never recorded successful staging, verify the staged contents and commit before approving and creating the tag manually."
+            echo "npm answers E409 (Cannot stage previously published version) for a version that is already staged. In that case finish the run that staged it. If that run never recorded successful staging, approve the staged version only if its SHASUM on npmjs.com equals $shasum, the tarball of this run, and create the tag manually on the commit that was built."
             echo "If npm requires a dist-tag, start a new run with -f dist_tag=<name>."
             exit 1
           fi
+          stage_id="$(sed -n 's/.*(staged with id \(.*\)).*/\1/p' "$answer" | tail -n 1)"
           {
             echo "### $PACKAGE@$VERSION is staged on npm, not published yet"
             echo
-            echo "An npm maintainer has to approve it with 2FA: on npmjs.com open the profile menu, then Staged Packages, then Approve. From a terminal: \`npm stage list $PACKAGE\`, then \`npm stage approve <stage-id>\`."
+            echo "An npm maintainer has to approve it with 2FA: on npmjs.com open the profile menu, then Staged Packages, then Approve. From a terminal: \`npm stage approve ${stage_id:-<stage-id>}\`."
             echo
-            echo "This run waits up to 20 minutes for the approval, then creates the tag and the GitHub release. If it ends red first, approve and use Re-run failed jobs."
+            echo "Approve only the staged version with this SHASUM:"
+            echo
+            echo "- SHASUM: \`$shasum\`"
+            echo "- Integrity: \`$INTEGRITY\`"
+            echo "- Built from commit: \`$COMMIT\`"
+            echo
+            echo "This run waits up to 20 minutes for the approval, then creates the tag and the GitHub release. If it ends red first, approve and use Re-run failed jobs on this run."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "::notice::$PACKAGE@$VERSION is staged, not published yet. Approve it on npmjs.com (profile menu, Staged Packages) with 2FA; this run waits for it."
+          echo "::notice::$PACKAGE@$VERSION is staged, not published yet. Approve the staged version with SHASUM $shasum on npmjs.com (profile menu, Staged Packages) with 2FA; this run waits for it."
 
   finalize:
     name: Wait for approval and create the GitHub release
@@ -377,7 +398,7 @@ jobs:
           if [ -z "$registry" ]; then
             echo "The last answer from npm:"
             cat "$errors"
-            echo "::error::npm does not serve $PACKAGE@$VERSION. If it is staged, an npm maintainer has to approve it with 2FA (npmjs.com, profile menu, Staged Packages). After the approval, use Re-run failed jobs on this run: it then creates the tag and the GitHub release."
+            echo "::error::npm does not serve $PACKAGE@$VERSION. If it is staged, an npm maintainer has to approve it with 2FA (npmjs.com, profile menu, Staged Packages). After the approval, use Re-run failed jobs on this run: it waits again, then creates the tag and the GitHub release. If the staged version was rejected, start a new run instead."
             exit 1
           fi
           if [ "$registry" != "$INTEGRITY" ]; then
