@@ -333,7 +333,8 @@ jobs:
             grep -h ' oidc ' "$HOME"/.npm/_logs/*-debug-*.log || true
             echo "::error::Staging $PACKAGE@$VERSION failed; the npm error is above."
             echo "For authentication or 404 errors, check the trusted publisher on npmjs.com for $PACKAGE ($GH_REPO, npm-publish.yml). A new entry expires unless its first release succeeds within 2 days."
-            echo "npm answers E409 (Cannot stage previously published version) for a version that is already staged. In that case finish the run that staged it. If that run never recorded successful staging, approve the staged version only if its SHASUM on npmjs.com equals $shasum, the tarball of this run, and create the tag manually on the commit that was built."
+            echo "npm answers E409 (Cannot stage previously published version) for a version that is already staged. Find the run that staged it and finish that run: after the approval, use Re-run failed jobs on it. If that run cannot finish the release, recover by hand: approve the staged version only if its SHASUM on npmjs.com is the one that run built (in its summary, or in its Pack the tarball step), then create the tag on the commit that run built."
+            echo "This run's tarball has SHASUM $shasum. If the staged version shows the same SHASUM, both runs built the same tarball, but not necessarily from the same commit, so do not tag this run's commit ($COMMIT) on that ground. If you cannot identify the staging run and its commit, settle that before creating the tag."
             echo "If npm requires a dist-tag, start a new run with -f dist_tag=<name>."
             exit 1
           fi
